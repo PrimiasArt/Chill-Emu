@@ -1,0 +1,71 @@
+{
+  "name": "default_landscape",
+  "display_name": "Mặc định Màn Ngang (16:9)",
+  "orientation": "landscape",
+  "dpad": {
+    "enabled": true,
+    "nx": 0.16,
+    "ny": 0.73,
+    "radius": 0.13,
+    "key_up": "W",
+    "key_down": "S",
+    "key_left": "A",
+    "key_right": "D"
+  },
+  "taps": [
+    {
+      "id": "atk",
+      "label": "Đánh thường",
+      "nx": 0.86,
+      "ny": 0.78,
+      "key": "SPACE",
+      "mode": "tap",
+      "cps": 10
+    },
+    {
+      "id": "sk1",
+      "label": "Chiêu 1",
+      "nx": 0.73,
+      "ny": 0.83,
+      "key": "Q",
+      "mode": "tap",
+      "cps": 10
+    },
+    {
+      "id": "sk2",
+      "label": "Chiêu 2",
+      "nx": 0.77,
+      "ny": 0.64,
+      "key": "E",
+      "mode": "tap",
+      "cps": 10
+    },
+    {
+      "id": "ult",
+      "label": "Chiêu Cuối",
+      "nx": 0.88,
+      "ny": 0.55,
+      "key": "R",
+      "mode": "tap",
+      "cps": 10
+    },
+    {
+      "id": "dash",
+      "label": "Né / Chạy",
+      "nx": 0.93,
+      "ny": 0.72,
+      "key": "SHIFT",
+      "mode": "tap",
+      "cps": 10
+    },
+    {
+      "id": "auto",
+      "label": "Auto / Skip",
+      "nx": 0.92,
+      "ny": 0.1,
+      "key": "F",
+      "mode": "toggle_rapid",
+      "cps": 8
+    }
+  ]
+}

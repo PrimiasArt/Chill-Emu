@@ -1,0 +1,62 @@
+{
+  "name": "default_portrait",
+  "display_name": "Mặc định Màn Dọc (9:16)",
+  "orientation": "portrait",
+  "dpad": {
+    "enabled": true,
+    "nx": 0.5,
+    "ny": 0.76,
+    "radius": 0.11,
+    "key_up": "W",
+    "key_down": "S",
+    "key_left": "A",
+    "key_right": "D"
+  },
+  "taps": [
+    {
+      "id": "atk",
+      "label": "Chính / Đánh",
+      "nx": 0.5,
+      "ny": 0.91,
+      "key": "SPACE",
+      "mode": "tap",
+      "cps": 10
+    },
+    {
+      "id": "sk1",
+      "label": "Kỹ năng Trái",
+      "nx": 0.2,
+      "ny": 0.89,
+      "key": "Q",
+      "mode": "tap",
+      "cps": 10
+    },
+    {
+      "id": "sk2",
+      "label": "Kỹ năng Phải",
+      "nx": 0.8,
+      "ny": 0.89,
+      "key": "E",
+      "mode": "tap",
+      "cps": 10
+    },
+    {
+      "id": "ult",
+      "label": "Tuyệt kỹ",
+      "nx": 0.84,
+      "ny": 0.75,
+      "key": "R",
+      "mode": "tap",
+      "cps": 10
+    },
+    {
+      "id": "auto",
+      "label": "Auto / Skip",
+      "nx": 0.88,
+      "ny": 0.08,
+      "key": "F",
+      "mode": "toggle_rapid",
+      "cps": 8
+    }
+  ]
+}
