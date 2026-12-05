@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -11,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from chill_emu.backend.adb_client import AdbClient
+from chill_emu.backend.win32_embed import get_host_memory_mb
 from chill_emu.config import find_avd_home
 
 
@@ -108,12 +111,23 @@ class PerformancePreset:
 
 
 PRESETS: Dict[str, PerformancePreset] = {
+    "potato": PerformancePreset(
+        key="potato",
+        label="Máy Yếu / RAM 4–8GB (540p • Siêu Nhẹ)",
+        description="2 nhân CPU • 1536 MB RAM • 960x540 • 30 FPS • Android Low-RAM — Dành riêng cho máy yếu / iGPU",
+        cpu_cores=2,
+        ram_mb=1536,
+        width=960,
+        height=540,
+        dpi=213,
+        vsync_fps=30,
+    ),
     "eco": PerformancePreset(
         key="eco",
-        label="Treo máy / Nhiều Acc (Eco 720p)",
-        description="2 nhân CPU • 3 GB RAM • 1280x720 • 30 FPS — Siêu nhẹ để chạy nhiều tab cày cuốc",
+        label="Treo máy / Nhiều Acc (Eco 720p • 2GB)",
+        description="2 nhân CPU • 2048 MB RAM • 1280x720 • 30 FPS — Nhẹ nhàng để chạy nhiều tab cày cuốc",
         cpu_cores=2,
-        ram_mb=3072,
+        ram_mb=2048,
         width=1280,
         height=720,
         dpi=240,
@@ -121,8 +135,8 @@ PRESETS: Dict[str, PerformancePreset] = {
     ),
     "balanced": PerformancePreset(
         key="balanced",
-        label="Cân bằng / Chơi Mượt (900p)",
-        description="4 nhân CPU • 4 GB RAM • 1600x900 • 60 FPS — Tối ưu cho đa số game RPG, Gacha, Chiến thuật",
+        label="Cân bằng / Chơi Mượt (900p • 4GB)",
+        description="4 nhân CPU • 4096 MB RAM • 1600x900 • 60 FPS — Tối ưu cho máy >= 12GB RAM",
         cpu_cores=4,
         ram_mb=4096,
         width=1600,
@@ -132,8 +146,8 @@ PRESETS: Dict[str, PerformancePreset] = {
     ),
     "ultra": PerformancePreset(
         key="ultra",
-        label="Cấu hình Cao / 120 FPS (Full HD)",
-        description="6 nhân CPU • 6 GB RAM • 1920x1080 • 120 FPS — Khai thác tối đa GPU rời cho game đồ họa nặng",
+        label="Cấu hình Cao / 120 FPS (Full HD • 6GB)",
+        description="6 nhân CPU • 6144 MB RAM • 1920x1080 • 120 FPS — Dành cho PC >= 16GB RAM + GPU rời",
         cpu_cores=6,
         ram_mb=6144,
         width=1920,
@@ -163,9 +177,45 @@ def _parse_kv_file(path: Path) -> Dict[str, str]:
 class SdkManager:
     """Discovers system images, creates/clones gaming AVDs, and runs ADB actions."""
 
-    def __init__(self, sdk_path: Path) -> None:
+    def __init__(self, sdk_path: Path, avd_home: Optional[Path] = None) -> None:
         self.sdk_path = sdk_path
-        self.avd_home = find_avd_home()
+        self.avd_home = avd_home if avd_home is not None else find_avd_home()
+        self.adb = AdbClient(adb_exe=self.adb_exe)
+
+    def set_avd_home(self, custom_path: str = "") -> Path:
+        """Switch active AVD storage directory (Portable Vault support)."""
+        self.avd_home = find_avd_home(custom_path)
+        self.avd_home.mkdir(parents=True, exist_ok=True)
+        return self.avd_home
+
+    def close_adb(self, serial: Optional[str] = None) -> None:
+        """Close persistent ADB shell connection(s)."""
+        if serial:
+            self.adb.close_serial(serial)
+        else:
+            self.adb.close_all()
+
+    def clear_avd_snapshots(self, avd_name: str) -> bool:
+        """Remove Quickboot snapshots of an AVD to recover from corrupt snapshot states."""
+        snap_dir = self.avd_home / f"{avd_name}.avd" / "snapshots"
+        if snap_dir.exists():
+            shutil.rmtree(snap_dir, ignore_errors=True)
+            return True
+        return False
+
+    def get_avd_disk_usage_mb(self, avd: AvdInfo) -> float:
+        """Return total size of an AVD folder in MB."""
+        total = 0
+        try:
+            for root, _dirs, files in os.walk(avd.avd_dir):
+                for fn in files:
+                    try:
+                        total += os.path.getsize(os.path.join(root, fn))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return total / (1024.0 * 1024.0)
 
     @property
     def emulator_exe(self) -> Path:
@@ -221,8 +271,16 @@ class SdkManager:
                 )
             )
 
-        # Prefer Play Store + standard 4KB page size first
-        images.sort(key=lambda x: (not x.has_playstore, x.is_16k_page, x.api_level))
+        # Prefer Play Store + 4KB page size + lightweight stable API (31..34) ahead of heavy preview APIs (36+)
+        def _img_sort_key(x: SystemImageInfo) -> tuple:
+            try:
+                api_num = float(x.api_level)
+            except ValueError:
+                api_num = 99.0
+            is_heavy_preview = api_num >= 36.0
+            return (not x.has_playstore, x.is_16k_page, is_heavy_preview, api_num)
+
+        images.sort(key=_img_sort_key)
         return images
 
     def list_avds(self) -> List[AvdInfo]:
@@ -302,7 +360,7 @@ class SdkManager:
         play_str = "true" if image.has_playstore else "false"
         tag_id = "google_apis_playstore" if image.has_playstore else "google_apis"
         tag_display = "Google APIs PlayStore" if image.has_playstore else "Google APIs"
-        heap_mb = max(256, min(768, ram_mb // 8))
+        heap_mb = max(192, min(768, ram_mb // 8))
 
         config_lines = [
             f"AvdId={safe_name}",
@@ -398,15 +456,18 @@ class SdkManager:
         cfg["hw.lcd.height"] = str(long_side)
         cfg["hw.lcd.density"] = str(dpi)
         cfg["hw.initialOrientation"] = "portrait"
-        cfg["hw.device.manufacturer"] = "Google"
-        cfg["hw.device.name"] = "Nexus 5X"
+        # Preserve existing device fingerprint so Google Play Services never invalidates login tokens!
+        cur_dev = cfg.get("hw.device.name", "")
+        if not cur_dev or cur_dev in ("pixel_tablet", "galaxy_tab_gaming"):
+            cfg["hw.device.manufacturer"] = "Google"
+            cfg["hw.device.name"] = "Nexus 5X"
         cfg["showDeviceFrame"] = "no"
         cfg["skin.dynamic"] = "no"
         cfg["skin.name"] = f"{short_side}x{long_side}"
         cfg["skin.path"] = "_no_skin"
         cfg["hw.gpu.enabled"] = "yes"
         cfg["hw.gpu.mode"] = "host"
-        cfg["vm.heapSize"] = str(max(256, min(768, ram_mb // 8)))
+        cfg["vm.heapSize"] = str(max(192, min(768, ram_mb // 8)))
 
         lines = [f"{k}={v}" for k, v in sorted(cfg.items())]
         cfg_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -428,8 +489,225 @@ class SdkManager:
         if avd_dir.exists():
             shutil.rmtree(avd_dir, ignore_errors=True)
 
+    def clone_avd(
+        self,
+        source_avd: AvdInfo,
+        new_name: str,
+        display_name: Optional[str] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
+    ) -> AvdInfo:
+        """Clone an existing AVD (preserving installed games & Play Store data, skipping locks/snapshots)."""
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", new_name.strip())
+        if not safe_name:
+            raise ValueError("Tên máy ảo bản sao không hợp lệ.")
+        dst_ini = self.avd_home / f"{safe_name}.ini"
+        dst_dir = self.avd_home / f"{safe_name}.avd"
+        if dst_dir.exists() or dst_ini.exists():
+            raise FileExistsError(f"Máy ảo '{safe_name}' đã tồn tại.")
+
+        if on_progress:
+            on_progress(f"Đang nhân bản dữ liệu từ {source_avd.name} -> {safe_name}...")
+
+        def _ignore_ephemeral(_dirpath: str, names: List[str]) -> List[str]:
+            skip = []
+            for n in names:
+                low = n.lower()
+                if low == "snapshots" or low.endswith(".lock") or low == "emulator-user.ini":
+                    skip.append(n)
+            return skip
+
+        shutil.copytree(source_avd.avd_dir, dst_dir, ignore=_ignore_ephemeral)
+
+        # Update config.ini identity fields
+        cfg_file = dst_dir / "config.ini"
+        disp = (display_name or f"{safe_name} (Clone)").strip()
+        if cfg_file.exists():
+            cfg = _parse_kv_file(cfg_file)
+            cfg["AvdId"] = safe_name
+            cfg["avd.ini.displayname"] = disp
+            lines = [f"{k}={v}" for k, v in sorted(cfg.items())]
+            cfg_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        # Write matching .ini pointer
+        ini_content = (
+            "avd.ini.encoding=UTF-8\n"
+            f"path={dst_dir}\n"
+            f"path.rel=avd\\{safe_name}.avd\n"
+            f"target={source_avd.target}\n"
+        )
+        dst_ini.write_text(ini_content, encoding="utf-8")
+
+        if on_progress:
+            on_progress(f"Đã nhân bản xong máy ảo {safe_name}!")
+
+        for avd in self.list_avds():
+            if avd.name == safe_name:
+                return avd
+        return AvdInfo(
+            name=safe_name,
+            display_name=disp,
+            ini_path=dst_ini,
+            avd_dir=dst_dir,
+            width=source_avd.width,
+            height=source_avd.height,
+            dpi=source_avd.dpi,
+            cpu_cores=source_avd.cpu_cores,
+            ram_mb=source_avd.ram_mb,
+            orientation=source_avd.orientation,
+            has_playstore=source_avd.has_playstore,
+            sysdir=source_avd.sysdir,
+            target=source_avd.target,
+        )
+
+    def upgrade_avd_system_image(self, avd_name: str, image: SystemImageInfo) -> AvdInfo:
+        """In-place Android OS upgrade preserving userdata (Google login, 2FA trust, installed games)."""
+        ini_path = self.avd_home / f"{avd_name}.ini"
+        avd_dir = self.avd_home / f"{avd_name}.avd"
+        cfg_file = avd_dir / "config.ini"
+        if not cfg_file.exists():
+            raise FileNotFoundError(f"Không tìm thấy cấu hình máy ảo '{avd_name}'.")
+
+        target_str = f"android-{image.api_level}"
+        play_str = "true" if image.has_playstore else "false"
+        tag_id = "google_apis_playstore" if image.has_playstore else "google_apis"
+        tag_display = "Google APIs PlayStore" if image.has_playstore else "Google APIs"
+
+        cfg = _parse_kv_file(cfg_file)
+        cfg["image.sysdir.1"] = image.rel_path
+        cfg["target"] = target_str
+        cfg["abi.type"] = image.abi
+        cfg["hw.cpu.arch"] = image.abi
+        cfg["PlayStore.enabled"] = play_str
+        cfg["tag.id"] = tag_id
+        cfg["tag.display"] = tag_display
+        cfg_file.write_text("\n".join(f"{k}={v}" for k, v in sorted(cfg.items())) + "\n", encoding="utf-8")
+
+        if ini_path.exists():
+            ini_kv = _parse_kv_file(ini_path)
+            ini_kv["target"] = target_str
+            ini_kv.setdefault("path", str(avd_dir))
+            ini_path.write_text("\n".join(f"{k}={v}" for k, v in ini_kv.items()) + "\n", encoding="utf-8")
+
+        # Clear old OS snapshots so next boot performs clean Android /data upgrade migration
+        self.clear_avd_snapshots(avd_name)
+        emu_user = avd_dir / "emulator-user.ini"
+        if emu_user.exists():
+            try:
+                emu_user.unlink()
+            except OSError:
+                pass
+
+        for refreshed in self.list_avds():
+            if refreshed.name == avd_name:
+                return refreshed
+        raise RuntimeError(f"Không thể đọc lại máy ảo '{avd_name}' sau khi nâng cấp.")
+
+    def export_avd_backup(
+        self,
+        avd: AvdInfo,
+        archive_path: Path,
+        on_progress: Optional[Callable[[str], None]] = None,
+    ) -> Path:
+        """Export an AVD (including Google sign-in & game userdata, excluding heavy snapshots) to .zip."""
+        archive_path.parent.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "format": "chillemu_avd_backup_v1",
+            "name": avd.name,
+            "display_name": avd.display_name,
+            "target": avd.target,
+        }
+        files_to_pack: List[Tuple[Path, str]] = []
+        for root, dirs, files in os.walk(avd.avd_dir):
+            # Prune snapshots and lock directories
+            dirs[:] = [d for d in dirs if d.lower() != "snapshots" and not d.lower().endswith(".lock")]
+            for fn in files:
+                low = fn.lower()
+                if low.endswith((".lock", ".tmp")) or low == "emulator-user.ini":
+                    continue
+                full_p = Path(root) / fn
+                rel_arc = "avd/" + full_p.relative_to(avd.avd_dir).as_posix()
+                files_to_pack.append((full_p, rel_arc))
+
+        total = max(1, len(files_to_pack))
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+            zf.writestr("chillemu_backup.json", json.dumps(meta, indent=2, ensure_ascii=False))
+            for idx, (full_p, rel_arc) in enumerate(files_to_pack, start=1):
+                if on_progress:
+                    on_progress(f"Đang đóng gói ({idx}/{total}): {full_p.name}...")
+                zf.write(full_p, rel_arc)
+        return archive_path
+
+    def import_avd_backup(
+        self,
+        archive_path: Path,
+        target_name: Optional[str] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
+    ) -> AvdInfo:
+        """Import a .zip AVD backup into current Portable/Default AVD Vault, preserving Google session."""
+        if not archive_path.exists():
+            raise FileNotFoundError(f"Không tìm thấy file backup: {archive_path}")
+
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            names = zf.namelist()
+            meta = {}
+            if "chillemu_backup.json" in names:
+                meta = json.loads(zf.read("chillemu_backup.json").decode("utf-8"))
+
+            raw_name = (target_name or meta.get("name") or archive_path.stem).strip()
+            safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", raw_name)
+            if not safe_name:
+                raise ValueError("Tên máy ảo khôi phục không hợp lệ.")
+
+            self.avd_home.mkdir(parents=True, exist_ok=True)
+            dst_ini = self.avd_home / f"{safe_name}.ini"
+            dst_dir = self.avd_home / f"{safe_name}.avd"
+            if dst_dir.exists() or dst_ini.exists():
+                raise FileExistsError(f"Máy ảo '{safe_name}' đã tồn tại trong thư mục lưu trữ.")
+
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            avd_members = [m for m in names if m.startswith("avd/") and not m.endswith("/")]
+            if not avd_members:
+                shutil.rmtree(dst_dir, ignore_errors=True)
+                raise ValueError("Gói backup không hợp lệ (thiếu dữ liệu avd/).")
+
+            total = len(avd_members)
+            for idx, member in enumerate(avd_members, start=1):
+                rel = Path(member[4:])
+                if ".." in rel.parts:
+                    continue
+                out_file = dst_dir / rel
+                out_file.parent.mkdir(parents=True, exist_ok=True)
+                if on_progress:
+                    on_progress(f"Đang khôi phục ({idx}/{total}): {out_file.name}...")
+                with zf.open(member, "r") as src_f, out_file.open("wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+
+        cfg_file = dst_dir / "config.ini"
+        target_str = meta.get("target", "android-34")
+        if cfg_file.exists():
+            cfg = _parse_kv_file(cfg_file)
+            target_str = cfg.get("target", target_str)
+            orig_name = meta.get("name", safe_name)
+            if safe_name != orig_name:
+                cfg["AvdId"] = safe_name
+                cfg["avd.ini.displayname"] = f"{safe_name} (Restored)"
+                cfg_file.write_text("\n".join(f"{k}={v}" for k, v in sorted(cfg.items())) + "\n", encoding="utf-8")
+
+        ini_content = (
+            "avd.ini.encoding=UTF-8\n"
+            f"path={dst_dir}\n"
+            f"path.rel=avd\\{safe_name}.avd\n"
+            f"target={target_str}\n"
+        )
+        dst_ini.write_text(ini_content, encoding="utf-8")
+
+        for avd in self.list_avds():
+            if avd.name == safe_name:
+                return avd
+        raise RuntimeError(f"Không thể nạp máy ảo '{safe_name}' sau khi khôi phục.")
+
     def ensure_default_gaming_avd(self) -> Optional[AvdInfo]:
-        """Ensure at least one ChillEmu_1 gaming AVD exists if a system image is installed."""
+        """Ensure at least one ChillEmu_1 AVD exists, automatically sized to Host PC RAM!"""
         avds = self.list_avds()
         for avd in avds:
             if avd.name.startswith("ChillEmu"):
@@ -437,7 +715,15 @@ class SdkManager:
         images = self.list_system_images()
         if not images:
             return avds[0] if avds else None
-        preset = PRESETS["balanced"]
+
+        total_mb, _avail_mb = get_host_memory_mb()
+        if total_mb <= 9000:
+            preset = PRESETS["potato"]
+        elif total_mb <= 13000:
+            preset = PRESETS["eco"]
+        else:
+            preset = PRESETS["balanced"]
+
         return self.create_gaming_avd(
             name="ChillEmu_1",
             display_name="Chill Emu #1 (Gaming)",
@@ -558,26 +844,19 @@ class SdkManager:
             return True, f"Đã cài đặt gói XAPK thành công ({len(apks)} split APKs)!"
 
     def get_foreground_package(self, adb_serial: str) -> Optional[str]:
-        """Detect the currently active Android app package name for auto-switching keymap profiles."""
-        if not self.adb_exe.exists():
+        """Detect the currently active Android app package name via zero-spawn ADB TCP."""
+        out = self.adb.shell_persistent(
+            adb_serial,
+            "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity'",
+            timeout=2.0,
+        )
+        if not out:
             return None
-        try:
-            res = subprocess.run(
-                [str(self.adb_exe), "-s", adb_serial, "shell", "dumpsys", "activity", "activities"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=2.0,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            for line in res.stdout.splitlines():
-                if "topResumedActivity" in line or "mResumedActivity" in line:
-                    m = re.search(r"([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/", line)
-                    if m:
-                        return m.group(1)
-        except Exception:
-            pass
+        for line in out.splitlines():
+            if "topResumedActivity" in line or "mResumedActivity" in line:
+                m = re.search(r"([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/", line)
+                if m:
+                    return m.group(1)
         return None
 
     def ensure_rotatable_phone_panel(self, avd: AvdInfo) -> AvdInfo:
@@ -612,88 +891,62 @@ class SdkManager:
 
     def configure_guest_auto_rotation(self, adb_serial: str) -> None:
         """Unlock Android WindowManager auto-rotation so apps switch freely between Portrait and Landscape."""
-        if not self.adb_exe.exists():
-            return
-        try:
-            subprocess.run(
-                [
-                    str(self.adb_exe),
-                    "-s",
-                    adb_serial,
-                    "shell",
-                    "wm fixed-to-user-rotation disabled; settings put system accelerometer_rotation 1",
-                ],
-                capture_output=True,
-                timeout=4.0,
-                creationflags=CREATE_NO_WINDOW,
-            )
-        except Exception:
-            pass
+        self.adb.shell_oneshot(
+            adb_serial,
+            "wm fixed-to-user-rotation disabled; settings put system accelerometer_rotation 1",
+            timeout=3.0,
+        )
+
+    @staticmethod
+    def _parse_runtime_output(output: str) -> AndroidRuntimeState:
+        state = AndroidRuntimeState()
+        found_orient = False
+        for line in output.splitlines():
+            s = line.strip()
+            if "cur=" in s and "init=" in s and state.cur_width == 0:
+                m_cur = re.search(r"cur=(\d+)x(\d+)", s)
+                if m_cur:
+                    state.cur_width = int(m_cur.group(1))
+                    state.cur_height = int(m_cur.group(2))
+            elif s.startswith("mLastOrientation=") and not found_orient:
+                try:
+                    state.last_orientation = int(s.split("=", 1)[1].strip())
+                    found_orient = True
+                except ValueError:
+                    pass
+            elif ("mCurrentFocus=Window{" in s or "mFocusedApp=ActivityRecord{" in s) and not state.foreground_package:
+                m_pkg = re.search(r"([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/", s)
+                if m_pkg:
+                    state.foreground_package = m_pkg.group(1)
+            elif "mInputShown=true" in s:
+                state.ime_visible = True
+        return state
 
     def poll_runtime_state(self, adb_serial: str) -> Optional[AndroidRuntimeState]:
-        """Query foreground package, requested orientation, live resolution, and soft keyboard (IME) state."""
-        if not self.adb_exe.exists():
+        """Query foreground package, requested orientation, live resolution, and IME via non-PTY ADB TCP."""
+        filtered_cmd = (
+            "dumpsys window displays | grep -E 'cur=|mLastOrientation=|mCurrentFocus=|mFocusedApp='; "
+            "dumpsys input_method | grep -m1 'mInputShown='"
+        )
+        out = self.adb.shell_oneshot(adb_serial, filtered_cmd, timeout=2.0)
+        if out is None:
             return None
-        try:
-            res = subprocess.run(
-                [
-                    str(self.adb_exe),
-                    "-s",
-                    adb_serial,
-                    "shell",
-                    "dumpsys window displays; dumpsys input_method",
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=2.0,
-                creationflags=CREATE_NO_WINDOW,
+        state = self._parse_runtime_output(out)
+        if state.cur_width == 0 and not state.foreground_package:
+            raw = self.adb.shell_oneshot(
+                adb_serial,
+                "dumpsys window displays; dumpsys input_method",
+                timeout=2.5,
             )
-            if res.returncode != 0 or not res.stdout:
+            if not raw:
                 return None
-
-            state = AndroidRuntimeState()
-            for line in res.stdout.splitlines():
-                s = line.strip()
-                if "cur=" in s and "init=" in s and state.cur_width == 0:
-                    m_cur = re.search(r"cur=(\d+)x(\d+)", s)
-                    if m_cur:
-                        state.cur_width = int(m_cur.group(1))
-                        state.cur_height = int(m_cur.group(2))
-                elif s.startswith("mLastOrientation="):
-                    try:
-                        state.last_orientation = int(s.split("=", 1)[1].strip())
-                    except ValueError:
-                        pass
-                elif ("mCurrentFocus=Window{" in s or "mFocusedApp=ActivityRecord{" in s) and not state.foreground_package:
-                    m_pkg = re.search(r"([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/", s)
-                    if m_pkg:
-                        state.foreground_package = m_pkg.group(1)
-                elif "mInputShown=true" in s:
-                    state.ime_visible = True
-            return state
-        except Exception:
-            return None
+            return self._parse_runtime_output(raw)
+        return state
 
     def open_play_store(self, adb_serial: str) -> None:
         """Launch Google Play Store directly inside the emulator."""
-        if not self.adb_exe.exists():
-            return
-        subprocess.Popen(
-            [
-                str(self.adb_exe),
-                "-s",
-                adb_serial,
-                "shell",
-                "monkey",
-                "-p",
-                "com.android.vending",
-                "-c",
-                "android.intent.category.LAUNCHER",
-                "1",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=CREATE_NO_WINDOW,
+        self.adb.shell_oneshot(
+            adb_serial,
+            "monkey -p com.android.vending -c android.intent.category.LAUNCHER 1",
+            timeout=2.0,
         )

@@ -13,5 +13,8 @@ build/
 
 # Local runtime state & screenshots
 data/settings.json
+data/vault.dpapi.json
+data/active_instances.json
 data/screenshots/
+data/logs/
 *.log

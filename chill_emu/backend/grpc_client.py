@@ -308,12 +308,17 @@ class EmulatorGrpcClient:
         threading.Thread(target=_shake_worker, daemon=True).start()
 
     def request_graceful_shutdown(self) -> bool:
-        """Ask QEMU to save quickboot snapshot and exit cleanly."""
+        """Ask QEMU host to save quickboot snapshot and terminate cleanly.
+
+        IMPORTANT: Must use TERMINATE (host exit), NEVER SHUTDOWN (guest OS poweroff)!
+        Using VmRunState.SHUTDOWN triggers Android guest 'reboot -p' while QEMU saves
+        'default_boot', poisoning the snapshot so subsequent boots immediately power off!
+        """
         if self._stub is None or not self.is_connected:
             return False
         try:
             self._stub.setVmState(
-                pb2.VmRunState(state=pb2.VmRunState.SHUTDOWN),
+                pb2.VmRunState(state=pb2.VmRunState.TERMINATE),
                 timeout=2.0,
             )
             return True
