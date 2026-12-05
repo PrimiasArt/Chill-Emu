@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from chill_emu.backend.win32_embed import set_overlay_click_through
+from chill_emu.backend.win32_embed import set_overlay_click_through, set_window_owner
 from chill_emu.input.keymapper import (
     AimSkillMapping,
     DpadMapping,
@@ -177,8 +177,8 @@ class KeymapOverlayWindow(QWidget):
         self.pressed_keys: Set[str] = set()
         self.free_look_active: bool = False
         self.perf_text: str = ""
+        self._owner_hwnd: int = 0
         self._last_sync_rect: Optional[Tuple[int, int, int, int]] = None
-        self._applied_win32_state: Optional[Tuple[int, bool]] = None
 
         # Editor interaction state
         self._create_tool: str = "tap"  # "tap" | "swipe" | "aim" | "macro"
@@ -192,9 +192,11 @@ class KeymapOverlayWindow(QWidget):
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.Tool
             | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.WindowTransparentForInput
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setMouseTracking(True)
 
         self._build_editor_bar()
@@ -374,6 +376,10 @@ class KeymapOverlayWindow(QWidget):
             self.perf_text = text
             self.update()
 
+    def set_owner_hwnd(self, owner_hwnd: int) -> None:
+        self._owner_hwnd = int(owner_hwnd or 0)
+        set_window_owner(int(self.winId()), self._owner_hwnd)
+
     def sync_to_viewport(self, global_top_left: QPoint, width: int, height: int, visible: bool) -> None:
         """Keep overlay locked to exact screen rect of the embedded emulator viewport (dirty-checked)."""
         need_visible = (
@@ -398,10 +404,7 @@ class KeymapOverlayWindow(QWidget):
 
         if not self.isVisible():
             self.show()
-            self._apply_win32_mode()
-            self.raise_()
-        elif rect_changed:
-            self.raise_()
+        self._apply_win32_mode()
 
     def _layout_editor_bar(self, width: int) -> None:
         if not self.edit_mode:
@@ -422,6 +425,8 @@ class KeymapOverlayWindow(QWidget):
         if enabled:
             self._backup_profile = self.profile.clone()
             self._refresh_editor_indicators()
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+            self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, False)
             self.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, False)
             self._layout_editor_bar(max(320, self.width()))
             self._editor_bar.show()
@@ -430,23 +435,20 @@ class KeymapOverlayWindow(QWidget):
             self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
         else:
             self._editor_bar.hide()
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, True)
             self.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
             if self.show_hints or self.free_look_active:
                 self.show()
             else:
                 self.hide()
 
-        self._applied_win32_state = None
         self._apply_win32_mode()
         self.update()
 
     def _apply_win32_mode(self) -> None:
         hwnd = int(self.winId())
-        want_ct = not self.edit_mode
-        if self._applied_win32_state == (hwnd, want_ct):
-            return
-        self._applied_win32_state = (hwnd, want_ct)
-        set_overlay_click_through(hwnd, click_through=want_ct)
+        set_overlay_click_through(hwnd, click_through=not self.edit_mode, owner_hwnd=self._owner_hwnd)
 
     # ------------------------------------------------------------------
     # Editor Toolbar Actions

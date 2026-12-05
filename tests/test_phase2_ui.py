@@ -102,6 +102,13 @@ class TestPhase2UI(unittest.TestCase):
                 self.assertIn("line 2", log_dlg.editor.toPlainText())
                 log_dlg.close()
 
+                # Verify overlay has WindowTransparentForInput in play mode (never blocks Android clicks!)
+                self.assertTrue(bool(win.overlay.windowFlags() & win.overlay.windowFlags().WindowTransparentForInput))
+                win.overlay.set_edit_mode(True)
+                self.assertFalse(bool(win.overlay.windowFlags() & win.overlay.windowFlags().WindowTransparentForInput))
+                win.overlay.set_edit_mode(False)
+                self.assertTrue(bool(win.overlay.windowFlags() & win.overlay.windowFlags().WindowTransparentForInput))
+
                 win._force_quit = True
                 win.close()
             finally:

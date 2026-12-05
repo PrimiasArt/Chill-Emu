@@ -53,15 +53,17 @@ from chill_emu.backend.sdk_manager import AndroidRuntimeState, AvdInfo, SdkManag
 from chill_emu.backend.win32_embed import (
     ProcessMetricsSampler,
     detach_embedded_window,
+    dismiss_emulator_popups,
     embed_window_as_child,
     ensure_embedded_geometry,
     find_emulator_windows,
     find_stock_toolbars_for_pids,
-    dismiss_emulator_popups,
+    get_client_screen_rect,
     hide_stock_toolbars,
     is_our_window_foreground,
     is_window_valid,
     resize_embedded_window,
+    set_docked_window_visible,
     set_process_tree_priority,
 )
 from chill_emu.config import AppSettings
@@ -234,6 +236,7 @@ class MainWindow(QMainWindow):
         self._last_orient_switch_ts: float = 0.0
         self._boot_started_ts: float = 0.0
         self._auto_cold_retried: bool = False
+        self._perf_summary: str = ""
         self._metrics_sampler = ProcessMetricsSampler()
 
         self._toast_revert_timer = QTimer(self)
@@ -1050,8 +1053,10 @@ class MainWindow(QMainWindow):
             self.overlay.set_edit_mode(False)
             self.btn_edit_km.setChecked(False)
         if self.overlay:
+            self.overlay.set_owner_hwnd(0)
             self.overlay.set_perf_text("")
             self.overlay.hide()
+        self._perf_summary = ""
         self.stage.perf_hud.hide()
         self.stage.toast.hide()
         self._toast_active = False
@@ -1216,6 +1221,10 @@ class MainWindow(QMainWindow):
         if not self.overlay:
             return
         if not self.settings.show_perf_hud or not self.running_emu or not self.embedded_hwnd or not self.isVisible():
+            if self._perf_summary:
+                self._perf_summary = ""
+                if not self._toast_active:
+                    self._refresh_status_badge()
             self.overlay.set_perf_text("")
             return
         ov = self.settings.get_overrides(self.running_emu.avd.name)
@@ -1226,7 +1235,19 @@ class MainWindow(QMainWindow):
             parts.append(f"AFK×{len(self.overlay.active_toggle_ids)}")
         if self._sync_mode != "off":
             parts.append("MASTER" if self._sync_mode == "master" else "SLAVE")
-        self.overlay.set_perf_text(" • ".join(parts))
+        self._perf_summary = " • ".join(parts)
+
+        # Only draw perf text on translucent overlay when gameplay HUD is already active;
+        # otherwise show telemetry cleanly in the TopBar StatusPill (zero Vulkan overlay churn!).
+        overlay_hud_needed = not self.is_system_screen and (
+            self.overlay.edit_mode
+            or self.settings.show_keymap_hints
+            or self.overlay.free_look_active
+            or bool(self.overlay.active_toggle_ids)
+        )
+        self.overlay.set_perf_text(self._perf_summary if overlay_hud_needed else "")
+        if not self._toast_active:
+            self._refresh_status_badge()
         self._sync_overlay_only(app_focused=self._window_focused)
 
     def _on_monitor_tick(self) -> None:
@@ -1309,30 +1330,41 @@ class MainWindow(QMainWindow):
                         int(self.stage.embed_host.winId()),
                         self.stage.embed_host.width(),
                         self.stage.embed_host.height(),
+                        owner_hwnd=int(self.winId()),
                     )
+                    if self.overlay:
+                        self.overlay.set_owner_hwnd(self.embedded_hwnd)
                     self._sync_embedded_and_overlay()
                     if not (self.grpc and self.grpc.is_booted):
                         self._set_status_pill("◌ Đang khởi động Android...", "booting")
                 else:
                     self.stage.launchpad.set_boot_stage(2)
         else:
-            if self._monitor_tick_count % 20 == 0:
-                stray_tools = find_stock_toolbars_for_pids(self.qemu_pids, exclude_hwnd=self.embedded_hwnd)
-                if stray_tools:
-                    hide_stock_toolbars(stray_tools)
-            if self._monitor_tick_count % 4 == 0:
-                ensure_embedded_geometry(
-                    self.embedded_hwnd,
-                    int(self.stage.embed_host.winId()),
-                    self.stage.embed_host.width(),
-                    self.stage.embed_host.height(),
-                )
+            if not self.isVisible() or self.isMinimized():
+                set_docked_window_visible(self.embedded_hwnd, False)
+            else:
+                set_docked_window_visible(self.embedded_hwnd, True)
+                if self._monitor_tick_count % 20 == 0:
+                    stray_tools = find_stock_toolbars_for_pids(self.qemu_pids, exclude_hwnd=self.embedded_hwnd)
+                    if stray_tools:
+                        hide_stock_toolbars(stray_tools)
+                top_modal = QApplication.activePopupWidget() or QApplication.activeModalWidget()
+                behind_hwnd = int(top_modal.winId()) if top_modal is not None else 0
+                if behind_hwnd or self._monitor_tick_count % 3 == 0:
+                    ensure_embedded_geometry(
+                        self.embedded_hwnd,
+                        int(self.stage.embed_host.winId()),
+                        self.stage.embed_host.width(),
+                        self.stage.embed_host.height(),
+                        owner_hwnd=int(self.winId()),
+                        behind_hwnd=behind_hwnd,
+                    )
 
         # Auto-close stock 'Compatibility Warnings' popup (16GB RAM hint) so it never blocks or jumps around
         if self.qemu_pids and (
             (time.monotonic() - self._boot_started_ts) < 90.0 or self._monitor_tick_count % 20 == 0
         ):
-            if dismiss_emulator_popups(self.qemu_pids):
+            if dismiss_emulator_popups(self.qemu_pids, main_hwnd=self.embedded_hwnd):
                 _log.info("Auto-closed stock emulator popup")
 
         if self.keymapper and self.overlay:
@@ -1362,12 +1394,15 @@ class MainWindow(QMainWindow):
             self._sync_overlay_only(app_focused=(focused or self._unfocused_ticks < 3))
 
     def _sync_embedded_and_overlay(self) -> None:
-        if self.embedded_hwnd:
+        if self.embedded_hwnd and self.isVisible() and not self.isMinimized():
+            top_modal = QApplication.activePopupWidget() or QApplication.activeModalWidget()
+            behind_hwnd = int(top_modal.winId()) if top_modal is not None else 0
             resize_embedded_window(
                 self.embedded_hwnd,
                 self.stage.embed_host.width(),
                 self.stage.embed_host.height(),
                 container_hwnd=int(self.stage.embed_host.winId()),
+                behind_hwnd=behind_hwnd,
             )
         self._sync_overlay_only(app_focused=True)
 
@@ -1427,6 +1462,9 @@ class MainWindow(QMainWindow):
             self._set_status_pill("Play Store", "typing")
             return
         ov = self.settings.get_overrides(self.running_emu.avd.name)
+        if self.settings.show_perf_hud and self._perf_summary:
+            self._set_status_pill(f"● {self._perf_summary}", "ready")
+            return
         orient_lbl = "9:16" if self.current_view_mode == "portrait" else "16:9"
         ro_lbl = " • 0GB" if (self.force_read_only or ov.read_only) else ""
         self._set_status_pill(f"● {orient_lbl} • {ov.vsync_fps}Hz{ro_lbl}", "ready")
@@ -1472,14 +1510,7 @@ class MainWindow(QMainWindow):
     def _get_viewport_screen_rect(self) -> Optional[tuple[int, int, int, int]]:
         if not self.stage.embed_host.isVisible():
             return None
-        tl = self.stage.embed_host.mapToGlobal(QPoint(0, 0))
-        dpr = self.devicePixelRatioF() or 1.0
-        return (
-            int(round(tl.x() * dpr)),
-            int(round(tl.y() * dpr)),
-            int(round(self.stage.embed_host.width() * dpr)),
-            int(round(self.stage.embed_host.height() * dpr)),
-        )
+        return get_client_screen_rect(int(self.stage.embed_host.winId()))
 
     def _show_sync_menu(self) -> None:
         menu = QMenu(self)
@@ -1811,6 +1842,8 @@ class MainWindow(QMainWindow):
             self.keymapper.release_held_keys_only()
         if self.overlay:
             self.overlay.hide()
+        if self.embedded_hwnd:
+            set_docked_window_visible(self.embedded_hwnd, False)
         self.hide()
         self._apply_eco_priority(hidden=True)
         self.tray.showMessage(
@@ -1823,6 +1856,8 @@ class MainWindow(QMainWindow):
     def _restore_from_tray(self) -> None:
         self._apply_eco_priority(hidden=False)
         self.showNormal()
+        if self.embedded_hwnd:
+            set_docked_window_visible(self.embedded_hwnd, True)
         self.activateWindow()
         self.raise_()
         QTimer.singleShot(80, self._sync_embedded_and_overlay)
@@ -1834,10 +1869,11 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._update_topbar_compactness()
+        self._sync_embedded_and_overlay()
 
     def moveEvent(self, event) -> None:
         super().moveEvent(event)
-        self._sync_overlay_only(app_focused=True)
+        self._sync_embedded_and_overlay()
 
     def changeEvent(self, event: QEvent) -> None:
         super().changeEvent(event)
@@ -1846,10 +1882,13 @@ class MainWindow(QMainWindow):
                 self._apply_eco_priority(hidden=True)
                 if self.overlay:
                     self.overlay.hide()
+                if self.embedded_hwnd:
+                    set_docked_window_visible(self.embedded_hwnd, False)
             else:
                 self._apply_eco_priority(hidden=False)
-                if self.overlay:
-                    QTimer.singleShot(60, self._sync_embedded_and_overlay)
+                if self.embedded_hwnd:
+                    set_docked_window_visible(self.embedded_hwnd, True)
+                QTimer.singleShot(60, self._sync_embedded_and_overlay)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         _log.info(

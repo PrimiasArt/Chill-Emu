@@ -38,7 +38,9 @@ WS_EX_NOACTIVATE = 0x08000000
 
 SW_HIDE = 0
 SW_SHOW = 5
+SW_SHOWNOACTIVATE = 4
 SW_RESTORE = 9
+GWLP_HWNDPARENT = -8
 
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
@@ -46,7 +48,9 @@ SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 SWP_SHOWWINDOW = 0x0040
+SWP_HIDEWINDOW = 0x0080
 SWP_NOCOPYBITS = 0x0100
+SWP_NOOWNERZORDER = 0x0200
 LWA_ALPHA = 0x00000002
 
 TH32CS_SNAPPROCESS = 0x00000002
@@ -194,6 +198,19 @@ def get_client_size(hwnd: int) -> Tuple[int, int]:
     return 0, 0
 
 
+def get_client_screen_rect(hwnd: int) -> Tuple[int, int, int, int]:
+    """Return physical Win32 screen (left, top, width, height) of hwnd's client area."""
+    rect = wintypes.RECT()
+    pt = wintypes.POINT(0, 0)
+    if (
+        hwnd
+        and user32.GetClientRect(hwnd, ctypes.byref(rect))
+        and user32.ClientToScreen(hwnd, ctypes.byref(pt))
+    ):
+        return pt.x, pt.y, max(1, rect.right - rect.left), max(1, rect.bottom - rect.top)
+    return get_window_rect(hwnd)
+
+
 def find_emulator_windows(
     root_pid: int,
     console_port: int,
@@ -283,7 +300,7 @@ def hide_stock_toolbars(tool_hwnds: List[int]) -> None:
 _EMU_POPUP_TITLES = ("Compatibility Warnings",)
 
 
-def dismiss_emulator_popups(pids: Set[int]) -> int:
+def dismiss_emulator_popups(pids: Set[int], main_hwnd: int = 0) -> int:
     """Auto-close blocking stock emulator info popups (e.g. 16GB RAM 'Compatibility Warnings')."""
     if not pids:
         return 0
@@ -301,6 +318,8 @@ def dismiss_emulator_popups(pids: Set[int]) -> int:
     user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
     for hwnd in targets:
         user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE -> QMessageBox closes like pressing OK
+    if main_hwnd and user32.IsWindow(main_hwnd) and not user32.IsWindowEnabled(main_hwnd):
+        user32.EnableWindow(main_hwnd, True)
     return len(targets)
 
 
@@ -335,19 +354,57 @@ def make_window_frameless_owned(emu_hwnd: int, owner_hwnd: int) -> None:
     )
 
 
-def embed_window_as_child(emu_hwnd: int, container_hwnd: int, width: int, height: int) -> None:
-    """Embed emulator HWND inside container_hwnd with WS_CLIPCHILDREN to prevent background flicker."""
-    # Ensure container & top-level root clip children so Qt never blits over Vulkan/OpenGL frames
-    for target_hwnd in (container_hwnd, user32.GetAncestor(container_hwnd, 2)):
-        if target_hwnd and user32.IsWindow(target_hwnd):
-            c_style = GetWindowLongPtrW(target_hwnd, GWL_STYLE)
-            if not (c_style & WS_CLIPCHILDREN):
-                SetWindowLongPtrW(target_hwnd, GWL_STYLE, c_style | WS_CLIPCHILDREN | WS_CLIPSIBLINGS)
+def set_window_owner(hwnd: int, owner_hwnd: int) -> None:
+    """Assign Win32 GWLP_HWNDPARENT owner so hwnd stays strictly above owner_hwnd without WS_CHILD."""
+    if not hwnd or not user32.IsWindow(hwnd):
+        return
+    cur_owner = GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT)
+    if cur_owner != int(owner_hwnd):
+        SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, int(owner_hwnd))
+
+
+def set_docked_window_visible(emu_hwnd: int, visible: bool) -> None:
+    """Hide or restore the docked top-level emulator window when Chill Emu minimizes/hides."""
+    if not emu_hwnd or not user32.IsWindow(emu_hwnd):
+        return
+    is_vis = bool(user32.IsWindowVisible(emu_hwnd))
+    if visible and not is_vis:
+        user32.ShowWindow(emu_hwnd, SW_SHOWNOACTIVATE)
+    elif not visible and is_vis:
+        user32.ShowWindow(emu_hwnd, SW_HIDE)
+
+
+def embed_window_as_child(
+    emu_hwnd: int,
+    container_hwnd: int,
+    width: int,
+    height: int,
+    owner_hwnd: int = 0,
+) -> None:
+    """Dock emulator HWND as a frameless owned top-level popup aligned to container_hwnd.
+
+    CRITICAL WHY NOT SetParent(WS_CHILD):
+    Inside qemu-system-x86_64.exe, EmulatorQtWindow (Qt6) is created as a top-level QWindow
+    (parent() == nullptr), so Qt6 always passes global screen coordinates (x, y) to SetWindowPos
+    whenever it rounds its skin aspect ratio (e.g. 484x860 -> 483x859). Under WS_CHILD, Win32
+    interprets (x, y) relative to container_hwnd, doubling (694, 105) -> (1388, 210) every tick
+    and breaking Qt6 mouse hit-testing! Keeping emu_hwnd as an owned top-level WS_POPUP preserves
+    1:1 global screen coordinates, zero flicker, and 100% native mouse/touch/keyboard input.
+    """
+    if not emu_hwnd or not user32.IsWindow(emu_hwnd):
+        return
+    root_owner = owner_hwnd or user32.GetAncestor(container_hwnd, 2) or container_hwnd
+
+    if GetWindowLongPtrW(emu_hwnd, GWL_STYLE) & WS_CHILD:
+        user32.SetParent(emu_hwnd, 0)
 
     user32.ShowWindow(emu_hwnd, SW_RESTORE)
+    if not user32.IsWindowEnabled(emu_hwnd):
+        user32.EnableWindow(emu_hwnd, True)
+
     style = GetWindowLongPtrW(emu_hwnd, GWL_STYLE)
     style &= ~(
-        WS_POPUP
+        WS_CHILD
         | WS_CAPTION
         | WS_THICKFRAME
         | WS_MINIMIZEBOX
@@ -356,58 +413,38 @@ def embed_window_as_child(emu_hwnd: int, container_hwnd: int, width: int, height
         | WS_BORDER
         | WS_DLGFRAME
     )
-    style |= WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN
+    style |= WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN
     SetWindowLongPtrW(emu_hwnd, GWL_STYLE, style)
 
     ex_style = GetWindowLongPtrW(emu_hwnd, GWL_EXSTYLE)
-    ex_style &= ~WS_EX_APPWINDOW
+    ex_style &= ~(WS_EX_APPWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT)
     ex_style |= WS_EX_TOOLWINDOW
     SetWindowLongPtrW(emu_hwnd, GWL_EXSTYLE, ex_style)
 
-    user32.SetParent(emu_hwnd, container_hwnd)
-    emu_tid = user32.GetWindowThreadProcessId(emu_hwnd, None)
-    host_tid = kernel32.GetCurrentThreadId()
-    if emu_tid and host_tid and emu_tid != host_tid:
-        user32.AttachThreadInput(host_tid, emu_tid, True)
+    SetWindowLongPtrW(emu_hwnd, GWLP_HWNDPARENT, int(root_owner))
 
-    cw, ch = get_client_size(container_hwnd)
+    sx, sy, cw, ch = get_client_screen_rect(container_hwnd)
     w = max(64, cw if cw > 0 else int(width))
     h = max(64, ch if ch > 0 else int(height))
     user32.SetWindowPos(
         emu_hwnd,
         0,
-        0,
-        0,
+        sx,
+        sy,
         w,
         h,
-        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
     )
 
 
 def detach_embedded_window(emu_hwnd: int, send_close: bool = False) -> bool:
-    """Detach embedded child window before parent closes; optionally post WM_CLOSE for clean Quickboot save."""
+    """Un-own and hide docked emulator window before closing; optionally post WM_CLOSE for Quickboot save."""
     if not emu_hwnd or not user32.IsWindow(emu_hwnd):
         return False
-    emu_tid = user32.GetWindowThreadProcessId(emu_hwnd, None)
-    host_tid = kernel32.GetCurrentThreadId()
-    if emu_tid and host_tid and emu_tid != host_tid:
-        user32.AttachThreadInput(host_tid, emu_tid, False)
-    # Hide first so the GPU surface never flashes on the desktop during Quickboot save
     user32.ShowWindow(emu_hwnd, SW_HIDE)
-    user32.SetParent(emu_hwnd, 0)
-    style = GetWindowLongPtrW(emu_hwnd, GWL_STYLE)
-    style &= ~WS_CHILD
-    style |= WS_POPUP
-    SetWindowLongPtrW(emu_hwnd, GWL_STYLE, style)
-    user32.SetWindowPos(
-        emu_hwnd,
-        0,
-        -32000,
-        -32000,
-        0,
-        0,
-        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-    )
+    SetWindowLongPtrW(emu_hwnd, GWLP_HWNDPARENT, 0)
+    if GetWindowLongPtrW(emu_hwnd, GWL_STYLE) & WS_CHILD:
+        user32.SetParent(emu_hwnd, 0)
     if send_close:
         WM_CLOSE = 0x0010
         return bool(user32.PostMessageW(emu_hwnd, WM_CLOSE, 0, 0))
@@ -419,72 +456,89 @@ def resize_embedded_window(
     width: int,
     height: int,
     container_hwnd: int = 0,
+    behind_hwnd: int = 0,
 ) -> None:
-    """Resize embedded emulator window using physical Win32 client dimensions (zero SWP_FRAMECHANGED spam)."""
-    if not emu_hwnd or not user32.IsWindow(emu_hwnd):
+    """Sync docked emulator window to container_hwnd's screen rect without fighting 1-2px aspect rounding."""
+    if not emu_hwnd or not user32.IsWindow(emu_hwnd) or not container_hwnd:
         return
-    parent = container_hwnd or user32.GetParent(emu_hwnd)
-    cw, ch = get_client_size(parent) if parent else (0, 0)
+    sx, sy, cw, ch = get_client_screen_rect(container_hwnd)
     w = max(64, cw if cw > 0 else int(width))
     h = max(64, ch if ch > 0 else int(height))
-    _, _, cur_w, cur_h = get_window_rect(emu_hwnd)
-    if abs(cur_w - w) <= 1 and abs(cur_h - h) <= 1:
+
+    cur_x, cur_y, cur_w, cur_h = get_window_rect(emu_hwnd)
+    # EmulatorQtWindow rounds skin aspect ratio by 1-2px (e.g. 484x860 -> 483x859):
+    # center within container and NEVER resend WM_SIZE if within 3px tolerance!
+    size_changed = abs(cur_w - w) > 3 or abs(cur_h - h) > 3
+    target_w = w if size_changed else cur_w
+    target_h = h if size_changed else cur_h
+    target_x = sx + (w - target_w) // 2
+    target_y = sy + (h - target_h) // 2
+    pos_changed = abs(cur_x - target_x) > 1 or abs(cur_y - target_y) > 1
+
+    if not size_changed and not pos_changed and not behind_hwnd:
         return
-    user32.SetWindowPos(
-        emu_hwnd,
-        0,
-        0,
-        0,
-        w,
-        h,
-        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-    )
+
+    flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS
+    insert_after = 0
+    if behind_hwnd and user32.IsWindow(behind_hwnd):
+        insert_after = int(behind_hwnd)
+    else:
+        flags |= SWP_NOZORDER
+    if not size_changed:
+        flags |= SWP_NOSIZE
+    if not pos_changed:
+        flags |= SWP_NOMOVE
+
+    user32.SetWindowPos(emu_hwnd, insert_after, target_x, target_y, target_w, target_h, flags)
 
 
-def ensure_embedded_geometry(emu_hwnd: int, container_hwnd: int, width: int, height: int) -> None:
-    """Keep embedded QEMU window locked to exact physical client rect of container_hwnd."""
-    if not emu_hwnd or not user32.IsWindow(emu_hwnd):
+def ensure_embedded_geometry(
+    emu_hwnd: int,
+    container_hwnd: int,
+    width: int,
+    height: int,
+    owner_hwnd: int = 0,
+    behind_hwnd: int = 0,
+) -> None:
+    """Ensure docked QEMU window stays enabled, owned by Chill Emu, and aligned to container_hwnd."""
+    if not emu_hwnd or not user32.IsWindow(emu_hwnd) or not container_hwnd:
         return
-    if user32.GetParent(emu_hwnd) != container_hwnd:
-        embed_window_as_child(emu_hwnd, container_hwnd, width, height)
+    root_owner = owner_hwnd or user32.GetAncestor(container_hwnd, 2) or container_hwnd
+    style = GetWindowLongPtrW(emu_hwnd, GWL_STYLE)
+    if (style & WS_CHILD) or (style & WS_CAPTION):
+        embed_window_as_child(emu_hwnd, container_hwnd, width, height, owner_hwnd=root_owner)
         return
-    cw, ch = get_client_size(container_hwnd)
-    w = max(64, cw if cw > 0 else int(width))
-    h = max(64, ch if ch > 0 else int(height))
-    p_left, p_top, _, _ = get_window_rect(container_hwnd)
-    c_left, c_top, c_w, c_h = get_window_rect(emu_hwnd)
-    if abs(c_w - w) > 2 or abs(c_h - h) > 2 or abs(c_left - p_left) > 3 or abs(c_top - p_top) > 3:
-        user32.SetWindowPos(
-            emu_hwnd,
-            0,
-            0,
-            0,
-            w,
-            h,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-        )
+    if GetWindowLongPtrW(emu_hwnd, GWLP_HWNDPARENT) != int(root_owner):
+        SetWindowLongPtrW(emu_hwnd, GWLP_HWNDPARENT, int(root_owner))
+    if not user32.IsWindowEnabled(emu_hwnd):
+        user32.EnableWindow(emu_hwnd, True)
+    resize_embedded_window(emu_hwnd, width, height, container_hwnd=container_hwnd, behind_hwnd=behind_hwnd)
 
 
-def set_overlay_click_through(overlay_hwnd: int, click_through: bool) -> None:
-    """Toggle WS_EX_TRANSPARENT | WS_EX_LAYERED on the HUD overlay window."""
+def set_overlay_click_through(overlay_hwnd: int, click_through: bool, owner_hwnd: int = 0) -> None:
+    """Enforce live Win32 WS_EX_TRANSPARENT | WS_EX_LAYERED on HUD overlay (never trust stale caches)."""
     if not overlay_hwnd or not user32.IsWindow(overlay_hwnd):
         return
-    ex = GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE)
-    ex |= WS_EX_LAYERED | WS_EX_TOOLWINDOW
+    if owner_hwnd and user32.IsWindow(owner_hwnd):
+        set_window_owner(overlay_hwnd, owner_hwnd)
+    cur_ex = GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE)
+    ex = cur_ex | WS_EX_LAYERED | WS_EX_TOOLWINDOW
+    ex &= ~WS_EX_APPWINDOW
     if click_through:
         ex |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
     else:
         ex &= ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
-    SetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE, ex)
-    user32.SetWindowPos(
-        overlay_hwnd,
-        0,
-        0,
-        0,
-        0,
-        0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-    )
+    if ex != cur_ex:
+        SetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE, ex)
+        user32.SetWindowPos(
+            overlay_hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
 
 
 def is_our_window_foreground(allowed_hwnds: Set[int], allowed_pids: Set[int]) -> bool:
