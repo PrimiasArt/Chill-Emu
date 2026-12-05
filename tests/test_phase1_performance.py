@@ -231,6 +231,28 @@ class TestPhase1Performance(unittest.TestCase):
         self.assertIsNone(fallback2)
         self.assertIn("WHPX", reason2)
 
+        # Normal WHPX/GPU startup banners + FATAL same-AVD error must NOT be blamed on WHPX or GPU
+        emu_dup = RunningEmulator(avd=dummy_avd, process=proc, console_port=5554, grpc_port=8554, gpu_mode="host")
+        for ln in (
+            "INFO         | Graphics backend: gfxstream",
+            "INFO         | Found physical GPU 'NVIDIA GeForce RTX 2060 SUPER'",
+            "INFO         |      Ok: Hypervisor compatibility to run avd: `ChillEmu_1` are met",
+            "WHPX on Windows 10.0.26200 detected.",
+            "FATAL        | Running multiple emulators with the same AVD is an experimental feature.",
+        ):
+            emu_dup.append_log(ln)
+        reason3, fallback3 = emu_dup.diagnose_failure()
+        self.assertEqual(fallback3, "AVD_ALREADY_RUNNING")
+        self.assertNotIn("WHPX", reason3)
+
+        emu_plain = RunningEmulator(avd=dummy_avd, process=proc, console_port=5554, grpc_port=8554, gpu_mode="host")
+        emu_plain.append_log("INFO         | Graphics backend: gfxstream")
+        emu_plain.append_log("WHPX on Windows 10.0.26200 detected.")
+        emu_plain.append_log("Windows Hypervisor Platform accelerator is operational")
+        reason4, fallback4 = emu_plain.diagnose_failure()
+        self.assertIsNone(fallback4)
+        self.assertNotIn("WHPX / Hyper-V", reason4)
+
     def test_win32_process_metrics_sampler(self) -> None:
         sampler = ProcessMetricsSampler()
         my_pid = os.getpid()

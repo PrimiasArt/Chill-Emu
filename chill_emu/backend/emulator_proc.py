@@ -49,6 +49,42 @@ def allocate_emulator_ports() -> Tuple[int, int]:
     raise RuntimeError("Không tìm thấy cổng trống cho máy ảo (5554..5618).")
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if os.name != "nt":
+        return False
+    import ctypes
+
+    k32 = ctypes.windll.kernel32
+    handle = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    try:
+        code = ctypes.c_ulong(0)
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == 259  # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(handle)
+
+
+def find_running_avd_pids(avd_name: str) -> List[int]:
+    """Return PIDs of live QEMU instances already running avd_name (from %TEMP%/avd/running/pid_*.ini)."""
+    running_dir = Path(os.environ.get("TEMP", "")) / "avd" / "running"
+    pids: List[int] = []
+    if not running_dir.is_dir():
+        return pids
+    for ini in running_dir.glob("pid_*.ini"):
+        try:
+            pid = int(ini.stem.split("_", 1)[1])
+            content = ini.read_text(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            continue
+        if f"avd.id={avd_name}\n" in content.replace("\r\n", "\n") + "\n" and _is_pid_alive(pid):
+            if "-read-only" not in content:
+                pids.append(pid)
+    return pids
+
+
 @dataclass
 class RunningEmulator:
     """Metadata, process handle, and ring-buffer log capture for an active emulator session."""
@@ -83,7 +119,31 @@ class RunningEmulator:
 
     def diagnose_failure(self) -> Tuple[str, Optional[str]]:
         """Analyze recent QEMU logs to return (user_friendly_reason, suggested_gpu_fallback)."""
-        logs = "\n".join(self.get_recent_logs(80)).lower()
+        raw_lines = self.get_recent_logs(80)
+        logs = "\n".join(raw_lines).lower()
+        if "running multiple emulators with the same avd" in logs:
+            return (
+                f"Máy ảo '{self.avd.name}' đang được mở ở một cửa sổ Chill Emu khác.\n\n"
+                "Hãy dùng cửa sổ đang chạy, tắt nó trước, hoặc mở 'Tab phụ chỉ đọc' (read-only).",
+                "AVD_ALREADY_RUNNING",
+            )
+        # Only treat WHPX as the culprit on real hypervisor errors, NOT the normal
+        # 'WHPX on Windows ... detected' / 'accelerator is operational' banner lines.
+        hv_error_lines = [
+            ln.lower()
+            for ln in raw_lines
+            if any(k in ln.lower() for k in ("whpx", "hypervisor", "haxm", "aehd", "virtualization"))
+            and not any(ok in ln.lower() for ok in ("detected", "is operational", "ok: hypervisor", "checking:"))
+        ]
+        fatal_lines = [ln for ln in raw_lines if ln.startswith("FATAL")]
+        # Normal startup banners mention gfxstream/Vulkan/GPU/snapshot: only scan real error lines.
+        err_logs = "\n".join(
+            ln.lower()
+            for ln in raw_lines
+            if any(k in ln.lower() for k in ("error", "fail", "fatal", "critical", "cannot", "unable", "corrupt"))
+            and "failed to load snapshot" not in ln.lower()
+            and "error -1 from the snapshot callback" not in ln.lower()
+        )
         if "loaded snapshot" in logs and (
             "unexpected vp exit code" in logs or "saving snapshot" in logs
         ):
@@ -97,25 +157,27 @@ class RunningEmulator:
                 "Hãy chuyển sang chế độ 'Máy Yếu (1.5GB RAM • 540p • Low-RAM)' để chạy mượt!",
                 "LOW_RAM_FALLBACK",
             )
-        if any(k in logs for k in ("whpx", "hypervisor", "hax", "aehd", "virtualization")):
+        if hv_error_lines and not any("unexpected vp exit code" in ln for ln in hv_error_lines):
             return (
                 "Lỗi ảo hóa phần cứng (WHPX / Hyper-V chưa bật hoặc bị xung đột). "
                 "Hãy bật Windows Hypervisor Platform trong Windows Features.",
                 None,
             )
-        if any(k in logs for k in ("vulkan", "opengl", "egl", "gpu", "graphics", "gfxstream", "angle")):
+        if fatal_lines:
+            return ("Emulator báo lỗi nghiêm trọng:\n\n" + "\n".join(fatal_lines[-3:]), None)
+        if any(k in err_logs for k in ("vulkan", "opengl", "egl", "gpu", "graphics", "gfxstream", "angle")):
             fallback = "angle_indirect" if self.gpu_mode != "angle_indirect" else "swiftshader_indirect"
             return (
                 f"Lỗi driver đồ họa GPU ở chế độ '{self.gpu_mode}'. "
                 f"Đề xuất chuyển sang '{fallback}' để tương thích ổn định hơn.",
                 fallback,
             )
-        if any(k in logs for k in ("snapshot", "qcow2", "corrupt")):
+        if any(k in err_logs for k in ("snapshot", "qcow2", "corrupt")):
             return (
                 "Snapshot Quickboot có dấu hiệu lỗi. Hãy thử khởi động sạch (Cold Boot).",
                 None,
             )
-        if any(k in logs for k in ("running multiple emulators", "lock", "in use")):
+        if any(k in err_logs for k in ("running multiple emulators", "lock", "in use")):
             return (
                 "Máy ảo này đang được mở ở một cửa sổ khác hoặc còn khóa file cũ.",
                 None,

@@ -46,7 +46,7 @@ from PySide6.QtWidgets import (
 )
 
 from chill_emu.backend.credential_vault import CredentialVault, VaultAccount, generate_totp
-from chill_emu.backend.emulator_proc import EmulatorLauncher, RunningEmulator
+from chill_emu.backend.emulator_proc import EmulatorLauncher, RunningEmulator, find_running_avd_pids
 from chill_emu.backend.grpc_client import EmulatorGrpcClient
 from chill_emu.backend.multi_sync import MultiInstanceSyncBus
 from chill_emu.backend.sdk_manager import AndroidRuntimeState, AvdInfo, SdkManager
@@ -894,6 +894,22 @@ class MainWindow(QMainWindow):
         avd = self.sdk.ensure_rotatable_phone_panel(avd)
         self._populate_avds(select_name=avd.name)
 
+        # Same AVD already running in another Chill Emu window -> QEMU would FATAL-exit immediately.
+        launch_read_only = self.force_read_only
+        busy_pids = [] if launch_read_only else find_running_avd_pids(avd.name)
+        if busy_pids:
+            _log.info("AVD %s already running (qemu pids=%s)", avd.name, busy_pids)
+            ans = QMessageBox.question(
+                self,
+                "Máy ảo đang chạy ở cửa sổ khác",
+                f"Máy ảo '{avd.name}' đang được mở ở một cửa sổ Chill Emu khác.\n\n"
+                "Bạn có muốn mở thêm một 'Tab phụ chỉ đọc' (read-only, dùng chung tài khoản, "
+                "không lưu thay đổi) không?\n\nChọn 'No' để hủy và dùng cửa sổ đang chạy.",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+            launch_read_only = True
+
         ov = self.settings.get_overrides(avd.name)
         short_s, long_s = min(avd.width, avd.height), max(avd.width, avd.height)
 
@@ -911,7 +927,7 @@ class MainWindow(QMainWindow):
                 avd,
                 ov,
                 cold_boot=cold_boot,
-                force_read_only=self.force_read_only,
+                force_read_only=launch_read_only,
                 avd_home=self.sdk.avd_home,
             )
             _log.info(
@@ -941,7 +957,7 @@ class MainWindow(QMainWindow):
         self._update_topbar_compactness()
 
         self.stage.launchpad.set_boot_stage(1)
-        ro_tag = " [Tab Phụ 0GB]" if self.force_read_only else ""
+        ro_tag = " [Tab Phụ 0GB]" if launch_read_only else ""
         boot_label = "Cold Boot" if cold_boot else "Đang khởi động"
         self._set_status_pill(f"◌ {boot_label} {avd.name}{ro_tag}...", "booting")
         self.setWindowTitle(f"Chill Emu — {avd.name}{ro_tag}")
@@ -1246,7 +1262,9 @@ class MainWindow(QMainWindow):
                 return
 
             if not was_booted or (rc is not None and rc != 0):
-                if fallback_gpu == "LOW_RAM_FALLBACK":
+                if fallback_gpu == "AVD_ALREADY_RUNNING":
+                    QMessageBox.information(self, "Máy ảo đang chạy ở cửa sổ khác", reason)
+                elif fallback_gpu == "LOW_RAM_FALLBACK":
                     ans = QMessageBox.question(
                         self,
                         "Thiếu RAM trống — Tự động bật Chế độ Máy Yếu?",
