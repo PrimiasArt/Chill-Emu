@@ -27,6 +27,12 @@ class TestPhase4PersistenceVault(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
 
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls.app is not None:
+            cls.app.processEvents()
+            cls.app = None
+
     def test_dpapi_vault_zero_plaintext_on_disk(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             vpath = Path(tmp) / "vault.dpapi.json"

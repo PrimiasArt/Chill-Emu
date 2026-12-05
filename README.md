@@ -18,14 +18,20 @@ python -m venv .venv
 ```
 
 ### Khởi chạy
-- Nhấn đúp file **`run_chill_emu.bat`** (chạy ẩn không hiện cửa sổ dòng lệnh đen).
+- **Chạy trực tiếp bản `.exe` (khuyên dùng):** Nhấn đúp **`dist\ChillEmu\ChillEmu.exe`** (hoặc shortcut **`Chill Emu.lnk`** / **`run_chill_emu.bat`** ở thư mục gốc).
+- **Đóng gói lại file `.exe` từ mã nguồn:**
+  ```powershell
+  .\.venv\Scripts\pip install pyinstaller
+  .\.venv\Scripts\python.exe build_exe.py            # Bản thư mục khởi động tức thì -> dist\ChillEmu\ChillEmu.exe
+  .\.venv\Scripts\python.exe build_exe.py --onefile  # Bản 1 file duy nhất -> dist\ChillEmu.exe
+  ```
 - Hoặc chạy trực tiếp bằng Python:
   ```powershell
   .\.venv\Scripts\python.exe main.py
   ```
 - Mở thêm cửa sổ treo nhiều tài khoản độc lập (Multi-Instance):
   ```powershell
-  .\.venv\Scripts\python.exe main.py --avd ChillEmu_2 --autostart
+  .\dist\ChillEmu\ChillEmu.exe --avd ChillEmu_2 --autostart
   ```
 
 ---

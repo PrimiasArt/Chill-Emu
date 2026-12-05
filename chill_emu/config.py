@@ -4,12 +4,29 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+def _resolve_project_root() -> Path:
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        if exe_dir.parent.name.lower() == "dist" and (exe_dir.parent.parent / "data").is_dir():
+            return exe_dir.parent.parent
+        return exe_dir
+    return Path(__file__).resolve().parent.parent
+
+
+def build_self_command(*extra_args: str) -> List[str]:
+    """Return command list to spawn another Chill Emu window in both script and frozen .exe modes."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *extra_args]
+    return [sys.executable, str(PROJECT_ROOT / "main.py"), *extra_args]
+
+
+PROJECT_ROOT = _resolve_project_root()
 DATA_DIR = PROJECT_ROOT / "data"
 KEYMAPS_DIR = DATA_DIR / "keymaps"
 SCREENSHOTS_DIR = DATA_DIR / "screenshots"

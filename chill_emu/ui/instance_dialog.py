@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from chill_emu.backend.sdk_manager import PRESETS, AvdInfo, SdkManager
-from chill_emu.config import AppSettings, InstanceOverrides, PROJECT_ROOT
+from chill_emu.config import AppSettings, InstanceOverrides, PROJECT_ROOT, build_self_command
 from chill_emu.ui.icons import svg_icon
 
 
@@ -623,11 +623,10 @@ class InstanceManagerDialog(QDialog):
             self.instancesChanged.emit("")
 
     def _spawn_avd_window(self, avd: AvdInfo, read_only: bool = False) -> None:
-        main_py = PROJECT_ROOT / "main.py"
-        cmd = [sys.executable, str(main_py), "--avd", avd.name, "--autostart"]
+        extra = ["--avd", avd.name, "--autostart"]
         if read_only:
-            cmd.append("--readonly")
-        subprocess.Popen(cmd, cwd=str(PROJECT_ROOT))
+            extra.append("--readonly")
+        subprocess.Popen(build_self_command(*extra), cwd=str(PROJECT_ROOT))
 
     def _spawn_multi_instance(self) -> None:
         avd = self._selected_avd()

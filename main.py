@@ -72,6 +72,11 @@ def _set_windows_app_id() -> None:
 
 
 def main() -> int:
+    if sys.stdout is None:
+        sys.stdout = open(__import__("os").devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(__import__("os").devnull, "w", encoding="utf-8")
+
     parser = argparse.ArgumentParser(description="Chill Emu - Lightweight Android Gaming Emulator")
     parser.add_argument("--avd", type=str, default="", help="AVD instance name to select")
     parser.add_argument("--autostart", action="store_true", help="Automatically boot the AVD on launch")

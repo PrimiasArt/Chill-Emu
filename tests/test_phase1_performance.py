@@ -346,6 +346,16 @@ class TestPhase1Performance(unittest.TestCase):
             self.assertEqual(sent_state.state, pb2.VmRunState.TERMINATE)
             self.assertNotEqual(sent_state.state, pb2.VmRunState.SHUTDOWN)
 
+            # Verify frozen .exe path resolution & self-spawn command builder
+            with patch.object(cfg_mod.sys, "frozen", True, create=True), patch.object(
+                cfg_mod.sys, "executable", str(root / "ChillEmu.exe")
+            ):
+                self.assertEqual(cfg_mod._resolve_project_root(), root.resolve())
+                self.assertEqual(
+                    cfg_mod.build_self_command("--avd", "ChillEmu_1", "--readonly"),
+                    [str(root / "ChillEmu.exe"), "--avd", "ChillEmu_1", "--readonly"],
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
